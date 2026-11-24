@@ -49,6 +49,54 @@ def sigmoid_focal_loss(inputs, targets, num_boxes, alpha: float = 0.25, gamma: f
     return loss.mean(1).sum() / num_boxes
 
 
+IGNORE_CLASS_LABEL = 77
+
+
+def sigmoid_focal_conf_another_loss(mask, inputs, targets, num_boxes, alpha: float = 0.25, gamma: float = 2):
+    prob = inputs.sigmoid()
+    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+    p_t = prob * targets + (1 - prob) * (1 - targets)
+    loss = ce_loss * ((1 - p_t) ** gamma)
+
+    if alpha >= 0:
+        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+        loss = alpha_t * loss
+
+    total_count = mask.numel()
+    valid_count = mask.sum()
+    if valid_count > 0:
+        loss = loss * mask * total_count / valid_count
+
+    return loss.mean(1).sum() / num_boxes
+
+
+def sigmoid_focal_another_loss(
+    inputs, targets, num_boxes, alpha: float = 0.25, gamma: float = 2, ignore_label: int = IGNORE_CLASS_LABEL
+):
+    prob = inputs.sigmoid()
+    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+
+    if ignore_label < targets.shape[-1]:
+        is_ignored = targets[:, :, ignore_label] > 0
+        mask = (~is_ignored).unsqueeze(-1).expand_as(targets).float()
+    else:
+        mask = torch.ones_like(targets)
+
+    p_t = prob * targets + (1 - prob) * (1 - targets)
+    loss = ce_loss * ((1 - p_t) ** gamma)
+
+    if alpha >= 0:
+        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+        loss = alpha_t * loss
+
+    total_count = mask.numel()
+    valid_count = mask.sum()
+    if valid_count > 0:
+        loss = loss * mask * total_count / valid_count
+
+    return loss.mean(1).sum() / num_boxes
+
+
 def dice_loss(
         inputs: torch.Tensor,
         targets: torch.Tensor,
@@ -76,6 +124,34 @@ dice_loss_jit = torch.jit.script(
 )  # type: torch.jit.ScriptModule
 
 
+def dice_loss_another(
+        inputs: torch.Tensor,
+        targets: torch.Tensor,
+        num_masks: float,
+        labels: torch.Tensor,
+        ignore_label: int = IGNORE_CLASS_LABEL,
+    ):
+    inputs = inputs.sigmoid()
+    inputs = inputs.flatten(1)
+
+    mask = (labels != ignore_label).unsqueeze(1).expand(-1, targets.shape[1]).float()
+    total_count = mask.numel()
+    valid_count = mask.sum()
+    if valid_count > 0:
+        inputs = inputs * mask * total_count / valid_count
+        targets = targets * mask * total_count / valid_count
+
+    numerator = 2 * (inputs * targets).sum(-1)
+    denominator = inputs.sum(-1) + targets.sum(-1)
+    loss = 1 - (numerator + 1) / (denominator + 1)
+    return loss.sum() / num_masks
+
+
+dice_loss_another_jit = torch.jit.script(
+    dice_loss_another
+)  # type: torch.jit.ScriptModule
+
+
 def sigmoid_ce_loss(
         inputs: torch.Tensor,
         targets: torch.Tensor,
@@ -98,6 +174,29 @@ def sigmoid_ce_loss(
 
 sigmoid_ce_loss_jit = torch.jit.script(
     sigmoid_ce_loss
+)  # type: torch.jit.ScriptModule
+
+
+def sigmoid_ce_loss_another(
+        inputs: torch.Tensor,
+        targets: torch.Tensor,
+        num_masks: float,
+        labels: torch.Tensor,
+        ignore_label: int = IGNORE_CLASS_LABEL,
+    ):
+    loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+
+    mask = (labels != ignore_label).unsqueeze(1).expand(-1, targets.shape[1]).float()
+    total_count = mask.numel()
+    valid_count = mask.sum()
+    if valid_count > 0:
+        loss = loss * mask * total_count / valid_count
+
+    return loss.mean(1).sum() / num_masks
+
+
+sigmoid_ce_loss_another_jit = torch.jit.script(
+    sigmoid_ce_loss_another
 )  # type: torch.jit.ScriptModule
 
 
@@ -270,7 +369,7 @@ class SetCriterion(nn.Module):
                                             dtype=src_logits.dtype, layout=src_logits.layout, device=src_logits.device)
         target_classes_onehot.scatter_(2, target_classes.unsqueeze(-1), 1)
         target_classes_onehot = target_classes_onehot[:,:,:-1]
-        loss_ce = sigmoid_focal_loss(src_logits, target_classes_onehot, num_boxes, alpha=self.focal_alpha, gamma=2) * src_logits.shape[1]
+        loss_ce = sigmoid_focal_another_loss(src_logits, target_classes_onehot, num_boxes, alpha=self.focal_alpha, gamma=2) * src_logits.shape[1]
         
 
  
@@ -300,8 +399,17 @@ class SetCriterion(nn.Module):
                                                 dtype=src_scores.dtype, layout=src_scores.layout, device=src_scores.device)
             target_score_onehot.scatter_(2, target_score.unsqueeze(-1), 1)
             target_score_onehot = target_score_onehot[:,:,:-1]
-    
-            loss_conf = sigmoid_focal_loss(src_scores, target_score_onehot, num_boxes, alpha=self.focal_alpha, gamma=2) * num_boxes
+
+            # 忽略 IGNORE_CLASS_LABEL 类别的置信度监督（vg-40 数据口径）
+            mask = (target_classes_o != IGNORE_CLASS_LABEL).float()
+            score_mask = torch.ones(src_scores.shape[:2], dtype=src_scores.dtype, device=src_scores.device)
+            mask = mask.to(dtype=score_mask.dtype)
+            score_mask[idx] = mask
+            score_mask = score_mask.unsqueeze(-1).expand_as(target_score_onehot)
+
+            assert (mask == 0).sum() == (score_mask == 0).sum(), 'mask and score_mask should have same number of zeros'
+
+            loss_conf = sigmoid_focal_conf_another_loss(score_mask, src_scores, target_score_onehot, num_boxes, alpha=self.focal_alpha, gamma=2) * num_boxes
             losses = {
             'loss_conf':loss_conf + (outputs['pred_logits']*0).sum()
             }
@@ -333,13 +441,19 @@ class SetCriterion(nn.Module):
 
         loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction='none')
         losses = {}
-        
-        losses['loss_bbox'] = loss_bbox.sum() / num_boxes if num_boxes > 0 else loss_bbox.sum() 
 
         loss_giou = 1 - torch.diag(box_ops.generalized_box_iou(
             box_ops.box_cxcywh_to_xyxy(src_boxes),
             box_ops.box_cxcywh_to_xyxy(target_boxes)))
 
+        labels = torch.cat([t['labels'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+        mask_0 = (labels != IGNORE_CLASS_LABEL).float()
+        mask_1 = mask_0.unsqueeze(1).expand(-1, loss_bbox.shape[1])
+        if mask_0.sum() > 0:
+            loss_bbox = loss_bbox * mask_1 * (mask_1.numel() / mask_1.sum())
+            loss_giou = loss_giou * mask_0 * (mask_0.numel() / mask_0.sum())
+
+        losses['loss_bbox'] = loss_bbox.sum() / num_boxes if num_boxes > 0 else loss_bbox.sum()
         losses['loss_giou'] = loss_giou.sum() / num_boxes if num_boxes > 0 else loss_giou.sum()
         # losses['loss_giou'] = loss_giou.sum() / num_boxes
 
@@ -420,10 +534,17 @@ class SetCriterion(nn.Module):
             align_corners=False,
         ).squeeze(1)
 
-        losses = {
-            "loss_mask": sigmoid_ce_loss_jit(point_logits, point_labels, num_masks),
-            "loss_dice": dice_loss_jit(point_logits, point_labels, num_masks),
-        }
+        all_labels = torch.cat([d['labels'] for d in targets], dim=0)
+        if all_labels.numel() == point_labels.shape[0]:
+            losses = {
+                "loss_mask": sigmoid_ce_loss_another_jit(point_logits, point_labels, num_masks, all_labels),
+                "loss_dice": dice_loss_another_jit(point_logits, point_labels, num_masks, all_labels),
+            }
+        else:
+            losses = {
+                "loss_mask": sigmoid_ce_loss_jit(point_logits, point_labels, num_masks),
+                "loss_dice": dice_loss_jit(point_logits, point_labels, num_masks),
+            }
 
         del src_masks
         del target_masks
