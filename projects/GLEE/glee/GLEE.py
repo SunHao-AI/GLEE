@@ -7,8 +7,13 @@ https://arxiv.org/abs/2312.09158
 """
 
 
+import datetime
+import json
 import math
+import threading
 from os import DirEntry
+
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -40,11 +45,51 @@ from .models.criterion import SetCriterion
 
 from detectron2.modeling.postprocessing import sem_seg_postprocess
 from .utils import box_ops
+from .utils.save_mask import get_json_template
 from scipy.optimize import linear_sum_assignment
 import os
 import copy
 
 __all__ = ["GLEE"]
+
+
+def save_image_with_boxes_masks(dataset_dict, save_path="", category=None):
+    """将 dataset_dict['image'] 保存成图片，并绘制框、掩码和类别。"""
+    img = dataset_dict["image"]
+    if isinstance(img, torch.Tensor):
+        img = img.cpu().numpy()
+    if img.shape[0] in (1, 3) and img.ndim == 3:
+        img = np.transpose(img, (1, 2, 0))
+    img = img.copy()
+
+    instances = dataset_dict["instances"]
+
+    if instances.has("gt_masks"):
+        bitmasks: BitMasks = instances.gt_masks
+        masks = bitmasks.tensor.cpu().numpy()
+        for m in masks:
+            color = np.array([0, 255, 0], dtype=np.uint8)
+            mask_area = m.astype(bool)
+            img[mask_area] = img[mask_area] * 0.5 + color * 0.5
+
+    if category is not None:
+        boxes = instances.gt_boxes.tensor.cpu().numpy().astype(int)
+        for box, cls in zip(boxes, category):
+            x1, y1, x2, y2 = box
+            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            cv2.putText(img, str(cls), (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+    elif instances.has("gt_boxes") and instances.has("gt_classes"):
+        boxes = instances.gt_boxes.tensor.cpu().numpy().astype(int)
+        classes = instances.gt_classes.cpu().numpy()
+        for box, cls in zip(boxes, classes):
+            x1, y1, x2, y2 = box
+            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            cv2.putText(img, str(cls), (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+
+    if save_path != "":
+        cv2.imwrite(save_path, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        print(f"保存完成: {save_path}")
+    return img
 
 
 @META_ARCH_REGISTRY.register()
@@ -417,6 +462,8 @@ class GLEE(nn.Module):
 
         self.is_lsj = cfg.INPUT.DATASET_MAPPER_NAME == "coco_instance_lsj"
 
+        self.colors = [np.random.randint(0, 255, (3,), dtype=np.uint8) for _ in range(200)]
+
         # for VIS
         self.is_multi_cls = True
         self.apply_cls_thres = 0.01
@@ -603,6 +650,156 @@ class GLEE(nn.Module):
 
         return batch_name_list, targets
 
+    def hflip_box_xyxy(self, box, img_width):
+        x1, y1, x2, y2 = box
+        return [img_width - x2, y1, img_width - x1, y2]
+
+    def save(self, images, batched_inputs, mask_cls_results, mask_pred_results, mask_box_results, task, batch_name_list):
+        assert batched_inputs[0]['image'].shape[1] == 1024 and batched_inputs[0]['image'].shape[2] == 1024
+        height = batched_inputs[0]['image'].shape[1]
+        width = batched_inputs[0]['image'].shape[2]
+        mask_pred_results = F.interpolate(
+            mask_pred_results,
+            size=(height, width),
+            mode="bilinear",
+            align_corners=False,
+        )
+        for mask_cls_result, mask_pred_result, mask_box_result, input_per_image, image_size in zip(
+            mask_cls_results, mask_pred_results, mask_box_results, batched_inputs, images.image_sizes
+        ):
+            new_size = mask_pred_result.shape[-2:]
+            if self.is_lsj:
+                resize_ratio = image_size[0] / max(height, width)
+                crop_size = (int(height * resize_ratio), int(width * resize_ratio))
+            else:
+                crop_size = image_size
+            mask_pred_result = mask_pred_result[None,][:, :, : crop_size[0], : crop_size[1]]
+            mask_pred_result = F.interpolate(mask_pred_result, size=(height, width), mode="bilinear", align_corners=False)[0]
+            mask_cls_result = mask_cls_result.to(mask_pred_result)
+            if not self.instance_on:
+                continue
+            mask_box_result = mask_box_result.to(mask_pred_result)
+            if self.is_lsj:
+                mask_box_result = self.LSJ_box_postprocess(mask_box_result, new_size, crop_size, height, width)
+            else:
+                height = new_size[0] / crop_size[0] * height
+                width = new_size[1] / crop_size[1] * width
+                mask_box_result = self.box_postprocess(mask_box_result, height, width)
+            instance_r = self.instance_inference(mask_cls_result, mask_pred_result, mask_box_result, task)
+
+            image = input_per_image['image'].cpu().numpy()
+            image = np.transpose(image, (1, 2, 0))
+            image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+            masks = instance_r.pred_masks.cpu().numpy()
+            boxes = instance_r.pred_boxes.tensor.cpu().numpy()
+            classes = instance_r.pred_classes.cpu().numpy()
+            scores = instance_r.scores.cpu().numpy()
+
+            pred_boxes = []
+            pred_labels = []
+            pred_scores = []
+            for i in range(len(masks)):
+                if scores[i] < 0.4:
+                    continue
+                color = self.colors[classes[i]]
+                colored_mask = np.zeros_like(image, dtype=np.uint8)
+                for c in range(3):
+                    colored_mask[:, :, c] = masks[i] * color[c]
+                image = cv2.addWeighted(image, 1, colored_mask, 0.5, 0)
+                x1, y1, x2, y2 = boxes[i].astype(int)
+                cv2.rectangle(image, (x1, y1), (x2, y2), color.tolist(), 2)
+                cv2.putText(image, f"{int(scores[i] * 100)} {batch_name_list[classes[i]]}", (x1, y1 - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color.tolist(), 1)
+                pred_boxes.append(boxes[i])
+                pred_labels.append(batch_name_list[classes[i]])
+                pred_scores.append(scores[i])
+
+            if random.random() < 0.1 and len(pred_boxes) > 0:
+                os.makedirs('tmp', exist_ok=True)
+                img_src = save_image_with_boxes_masks(input_per_image, category=input_per_image['object_descriptions'])
+                img_src = cv2.cvtColor(img_src, cv2.COLOR_RGB2BGR)
+                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                if 'save_name' in input_per_image:
+                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.{os.path.basename(input_per_image['save_name'])}.jpg", image)
+                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.{os.path.basename(input_per_image['save_name'])}.src.jpg", img_src)
+                else:
+                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.jpg", image)
+                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.src.jpg", img_src)
+            if len(pred_scores) == 0:
+                continue
+
+            combined = list(zip(pred_scores, pred_boxes, pred_labels))
+            combined_sorted = sorted(combined, key=lambda x: x[0], reverse=True)
+            pred_scores, pred_boxes, pred_labels = zip(*combined_sorted)
+            pred_scores = list(pred_scores)
+            pred_boxes = list(pred_boxes)
+            pred_labels = list(pred_labels)
+
+            shapes = []
+            for score, pred_box, pred_label in zip(pred_scores, pred_boxes, pred_labels):
+                shapes.append([score, pred_box, pred_label])
+
+            shapes_ = []
+            image_load = cv2.imread(input_per_image['save_name'])
+            if input_per_image['crop_box'] is None:
+                sx = image_load.shape[1] / width
+                sy = image_load.shape[0] / height
+                offx = 0
+                offy = 0
+            else:
+                crop_box = input_per_image['crop_box']
+                sx = (crop_box[2] - crop_box[0]) / width
+                sy = (crop_box[3] - crop_box[1]) / height
+                offx = crop_box[0]
+                offy = crop_box[1]
+            data = get_json_template(picname=os.path.basename(input_per_image['save_name']), height=image_load.shape[0], width=image_load.shape[1])
+            for shape in shapes:
+                data['shapes'][0]['label'] = str(shape[2])
+                data['shapes'][0]['text'] = str(shape[0])
+                if input_per_image.get('flip', False):
+                    shape[1] = self.hflip_box_xyxy(shape[1], width)
+                x1, y1, x2, y2 = shape[1]
+                x1 = int(x1 * sx) + offx
+                y1 = int(y1 * sy) + offy
+                x2 = int(x2 * sx) + offx
+                y2 = int(y2 * sy) + offy
+                data['shapes'][0]['points'] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+                shapes_.append(copy.deepcopy(data['shapes'][0]))
+                cv2.rectangle(image_load, (x1, y1), (x2, y2), color.tolist(), 2)
+                if input_per_image['crop_box'] is not None:
+                    cv2.rectangle(image_load, (crop_box[0], crop_box[1]), (crop_box[2], crop_box[3]), color.tolist(), 2)
+                cv2.putText(image_load, f"{int(shape[0] * 100)} {shape[2]}", (x1, y1 - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color.tolist(), 1)
+            data['shapes'] = shapes_
+            try:
+                jsonname = 'cache/' + input_per_image['save_name'][:input_per_image['save_name'].rfind('.')] + '.json'
+                if os.path.exists(jsonname):
+                    with open(jsonname, 'r') as f:
+                        json_data = json.load(f)
+                    data['shapes'].extend(json_data['shapes'])
+                os.makedirs(os.path.dirname(jsonname), exist_ok=True)
+                with open(jsonname, 'w') as f:
+                    json.dump(data, f, indent=4)
+                cv2.imwrite(os.path.dirname(jsonname) + '/' + os.path.basename(input_per_image['save_name']), image_load)
+            except Exception as e:
+                print(e)
+
+    def save_thread(self, images, batched_inputs, outputs, task, batch_name_list):
+        if not any('jsonname' in batch for batch in batched_inputs):
+            return False
+        t = threading.Thread(target=self.save, args=(
+            copy.deepcopy(images),
+            copy.deepcopy(batched_inputs),
+            copy.deepcopy(outputs["pred_logits"].detach().clone()),
+            copy.deepcopy(outputs["pred_masks"].detach().clone()),
+            copy.deepcopy(outputs["pred_boxes"].detach().clone()),
+            task,
+            batch_name_list,
+        ))
+        t.start()
+        return True
+
     def forward(self, batched_inputs):
 
         task, prompt_list = self.get_task_name(batched_inputs)
@@ -638,6 +835,8 @@ class GLEE(nn.Module):
                 losses = self.criterion(outputs, targets, mask_dict, task)
                 losses.update({"track_loss": track_loss})
                 losses.update({"dist_loss": dist_loss})
+
+            self.save_thread(images, batched_inputs, outputs, task, batch_name_list)
 
             for k in list(losses.keys()):
                 if k in self.criterion.weight_dict:
