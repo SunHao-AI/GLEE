@@ -50,9 +50,22 @@ def sigmoid_focal_loss(inputs, targets, num_boxes, alpha: float = 0.25, gamma: f
 
 
 IGNORE_CLASS_LABEL = 77
+"""vg-40 训练口径下不参与分类/置信度/mask 监督的类别下标。"""
 
 
-def sigmoid_focal_conf_another_loss(mask, inputs, targets, num_boxes, alpha: float = 0.25, gamma: float = 2):
+def sigmoid_focal_conf_another_loss(
+    mask: torch.Tensor,
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    num_boxes: float,
+    alpha: float = 0.25,
+    gamma: float = 2,
+) -> torch.Tensor:
+    """带样本重加权的 focal loss：mask 为 0 的元素不参与，保留元素按比例放大。
+
+    与 sigmoid_focal_loss 的唯一区别是最后的 有效元素数/总元素数 缩放，
+    使忽略部分样本后 loss 量级与全量监督时一致。
+    """
     prob = inputs.sigmoid()
     ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
     p_t = prob * targets + (1 - prob) * (1 - targets)
@@ -71,8 +84,19 @@ def sigmoid_focal_conf_another_loss(mask, inputs, targets, num_boxes, alpha: flo
 
 
 def sigmoid_focal_another_loss(
-    inputs, targets, num_boxes, alpha: float = 0.25, gamma: float = 2, ignore_label: int = IGNORE_CLASS_LABEL
-):
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    num_boxes: float,
+    alpha: float = 0.25,
+    gamma: float = 2,
+    ignore_label: int = IGNORE_CLASS_LABEL,
+) -> torch.Tensor:
+    """忽略 targets 中 ignore_label 整列的 focal loss。
+
+    命中该类别的 query 整行权重置 0，其余元素按比例放大。
+    targets 列数不足 ignore_label + 1（如类别数很少的任务）时退化为无掩码版本，
+    保证其他数据集的行为与 sigmoid_focal_loss 完全一致。
+    """
     prob = inputs.sigmoid()
     ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
 
@@ -130,7 +154,8 @@ def dice_loss_another(
         num_masks: float,
         labels: torch.Tensor,
         ignore_label: int = IGNORE_CLASS_LABEL,
-    ):
+    ) -> torch.Tensor:
+    """忽略 ignore_label 样本的 dice loss（vg-40 训练口径），其余样本按比例放大。"""
     inputs = inputs.sigmoid()
     inputs = inputs.flatten(1)
 
@@ -183,7 +208,8 @@ def sigmoid_ce_loss_another(
         num_masks: float,
         labels: torch.Tensor,
         ignore_label: int = IGNORE_CLASS_LABEL,
-    ):
+    ) -> torch.Tensor:
+    """忽略 ignore_label 样本的逐点 BCE loss（vg-40 训练口径），其余样本按比例放大。"""
     loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
 
     mask = (labels != ignore_label).unsqueeze(1).expand(-1, targets.shape[1]).float()
@@ -446,6 +472,7 @@ class SetCriterion(nn.Module):
             box_ops.box_cxcywh_to_xyxy(src_boxes),
             box_ops.box_cxcywh_to_xyxy(target_boxes)))
 
+        # 77 类不算框回归误差，其余样本按比例放大
         labels = torch.cat([t['labels'][i] for t, (_, i) in zip(targets, indices)], dim=0)
         mask_0 = (labels != IGNORE_CLASS_LABEL).float()
         mask_1 = mask_0.unsqueeze(1).expand(-1, loss_bbox.shape[1])
@@ -534,6 +561,7 @@ class SetCriterion(nn.Module):
             align_corners=False,
         ).squeeze(1)
 
+        # 采样点按 mask 组织，标签按框组织；数量不一致的任务回落到无掩码实现
         all_labels = torch.cat([d['labels'] for d in targets], dim=0)
         if all_labels.numel() == point_labels.shape[0]:
             losses = {

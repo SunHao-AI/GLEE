@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 from detectron2.structures import Boxes, ImageList, Instances, BitMasks
 from detectron2.data.datasets.lvis_v1_categories import LVIS_CATEGORIES
 from .data.datasets.objects365_v2 import categories as OBJ365_CATEGORIESV2
@@ -52,9 +52,18 @@ import copy
 
 __all__ = ["GLEE"]
 
+# 与 vg-40 部署副本保持一致的导出参数
+SAVE_SCORE_THRESHOLD = 0.4
+SAVE_DEBUG_PROBABILITY = 0.1
 
-def save_image_with_boxes_masks(dataset_dict, save_path="", category=None):
-    """将 dataset_dict['image'] 保存成图片，并绘制框、掩码和类别。"""
+
+def save_image_with_boxes_masks(
+    dataset_dict: Dict, save_path: str = "", category: Optional[List[str]] = None
+) -> np.ndarray:
+    """把 dataset_dict['image'] 画成带框、掩码和类别的 RGB 图（不写盘，save_path 为空时）。
+
+    仅用于训练期的可视化抽样，依赖样本自带 instances（gt_masks / gt_boxes / gt_classes）。
+    """
     img = dataset_dict["image"]
     if isinstance(img, torch.Tensor):
         img = img.cpu().numpy()
@@ -650,11 +659,26 @@ class GLEE(nn.Module):
 
         return batch_name_list, targets
 
-    def hflip_box_xyxy(self, box, img_width):
+    def hflip_box_xyxy(self, box, img_width: int) -> List[float]:
+        """把水平翻转图的 xyxy 框映射回未翻转坐标。"""
         x1, y1, x2, y2 = box
         return [img_width - x2, y1, img_width - x1, y2]
 
-    def save(self, images, batched_inputs, mask_cls_results, mask_pred_results, mask_box_results, task, batch_name_list):
+    def save(
+        self,
+        images: ImageList,
+        batched_inputs: List[Dict],
+        mask_cls_results: torch.Tensor,
+        mask_pred_results: torch.Tensor,
+        mask_box_results: torch.Tensor,
+        task: str,
+        batch_name_list: List[str],
+    ) -> None:
+        """把当前批的预测画到图上，并按 labelme 模板写回 cache/ 下的 json。
+
+        只有样本带 save_name / crop_box / flag 等部署键时才会被 save_thread 调用；
+        输入图像按服务器约定固定为 1024x1024。
+        """
         assert batched_inputs[0]['image'].shape[1] == 1024 and batched_inputs[0]['image'].shape[2] == 1024
         height = batched_inputs[0]['image'].shape[1]
         width = batched_inputs[0]['image'].shape[2]
@@ -699,13 +723,12 @@ class GLEE(nn.Module):
             pred_boxes = []
             pred_labels = []
             pred_scores = []
+            pred_colors = []
             for i in range(len(masks)):
-                if scores[i] < 0.4:
+                if scores[i] < SAVE_SCORE_THRESHOLD:
                     continue
                 color = self.colors[classes[i]]
-                colored_mask = np.zeros_like(image, dtype=np.uint8)
-                for c in range(3):
-                    colored_mask[:, :, c] = masks[i] * color[c]
+                colored_mask = (masks[i][:, :, None] * color[None, None, :]).astype(np.uint8)
                 image = cv2.addWeighted(image, 1, colored_mask, 0.5, 0)
                 x1, y1, x2, y2 = boxes[i].astype(int)
                 cv2.rectangle(image, (x1, y1), (x2, y2), color.tolist(), 2)
@@ -714,8 +737,9 @@ class GLEE(nn.Module):
                 pred_boxes.append(boxes[i])
                 pred_labels.append(batch_name_list[classes[i]])
                 pred_scores.append(scores[i])
+                pred_colors.append(color)
 
-            if random.random() < 0.1 and len(pred_boxes) > 0:
+            if random.random() < SAVE_DEBUG_PROBABILITY and len(pred_boxes) > 0:
                 os.makedirs('tmp', exist_ok=True)
                 img_src = save_image_with_boxes_masks(input_per_image, category=input_per_image['object_descriptions'])
                 img_src = cv2.cvtColor(img_src, cv2.COLOR_RGB2BGR)
@@ -729,16 +753,12 @@ class GLEE(nn.Module):
             if len(pred_scores) == 0:
                 continue
 
-            combined = list(zip(pred_scores, pred_boxes, pred_labels))
-            combined_sorted = sorted(combined, key=lambda x: x[0], reverse=True)
-            pred_scores, pred_boxes, pred_labels = zip(*combined_sorted)
-            pred_scores = list(pred_scores)
-            pred_boxes = list(pred_boxes)
-            pred_labels = list(pred_labels)
-
-            shapes = []
-            for score, pred_box, pred_label in zip(pred_scores, pred_boxes, pred_labels):
-                shapes.append([score, pred_box, pred_label])
+            shapes = sorted(
+                zip(pred_scores, pred_boxes, pred_labels, pred_colors),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+            shapes = [[score, box, label, color] for score, box, label, color in shapes]
 
             shapes_ = []
             image_load = cv2.imread(input_per_image['save_name'])
@@ -766,11 +786,12 @@ class GLEE(nn.Module):
                 y2 = int(y2 * sy) + offy
                 data['shapes'][0]['points'] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
                 shapes_.append(copy.deepcopy(data['shapes'][0]))
-                cv2.rectangle(image_load, (x1, y1), (x2, y2), color.tolist(), 2)
+                color = shape[3].tolist()
+                cv2.rectangle(image_load, (x1, y1), (x2, y2), color, 2)
                 if input_per_image['crop_box'] is not None:
-                    cv2.rectangle(image_load, (crop_box[0], crop_box[1]), (crop_box[2], crop_box[3]), color.tolist(), 2)
+                    cv2.rectangle(image_load, (crop_box[0], crop_box[1]), (crop_box[2], crop_box[3]), color, 2)
                 cv2.putText(image_load, f"{int(shape[0] * 100)} {shape[2]}", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color.tolist(), 1)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
             data['shapes'] = shapes_
             try:
                 jsonname = 'cache/' + input_per_image['save_name'][:input_per_image['save_name'].rfind('.')] + '.json'
@@ -785,19 +806,31 @@ class GLEE(nn.Module):
             except Exception as e:
                 print(e)
 
-    def save_thread(self, images, batched_inputs, outputs, task, batch_name_list):
+    def save_thread(
+        self,
+        images: ImageList,
+        batched_inputs: List[Dict],
+        outputs: Dict[str, torch.Tensor],
+        task: str,
+        batch_name_list: List[str],
+    ) -> bool:
+        """异步触发 save()，返回是否启动。
+
+        仅当批内存在带 jsonname 键的部署样本时才启动，避免普通训练批次
+        为线程做无谓的张量深拷贝。
+        """
         if not any('jsonname' in batch for batch in batched_inputs):
             return False
-        t = threading.Thread(target=self.save, args=(
+        worker = threading.Thread(target=self.save, args=(
             copy.deepcopy(images),
             copy.deepcopy(batched_inputs),
-            copy.deepcopy(outputs["pred_logits"].detach().clone()),
-            copy.deepcopy(outputs["pred_masks"].detach().clone()),
-            copy.deepcopy(outputs["pred_boxes"].detach().clone()),
+            outputs["pred_logits"].detach().clone(),
+            outputs["pred_masks"].detach().clone(),
+            outputs["pred_boxes"].detach().clone(),
             task,
             batch_name_list,
         ))
-        t.start()
+        worker.start()
         return True
 
     def forward(self, batched_inputs):

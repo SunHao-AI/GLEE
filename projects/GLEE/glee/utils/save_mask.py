@@ -7,7 +7,7 @@
 """
 
 
-def get_json_template(picname="", height=0, width=0):
+def get_json_template(picname: str = "", height: int = 0, width: int = 0) -> dict:
     coco_output = {
         "version": "0.2.23",
         "imagePath": picname,
