@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Sequence, Tuple
 
@@ -161,8 +162,10 @@ class GLEEWorker:
 
         cfg = get_cfg()
         add_glee_config(cfg)
-        cfg.merge_from_file(self.cfg.config_file)
-        cfg.merge_from_list(["MODEL.WEIGHTS", self.cfg.weights])
+        # realpath 解析符号链接后再 merge: fvcore 的 _BASE_ 按配置所在目录解析,
+        # custom_config/xxx.yaml 这类软链会让 "../Lite/..." 解到错误的父目录
+        cfg.merge_from_file(os.path.realpath(self.cfg.config_file))
+        cfg.merge_from_list(["MODEL.WEIGHTS", os.path.realpath(self.cfg.weights)])
         cfg.MODEL.DEVICE = self.cfg.device
         # GLEE.__init__ 读取 cfg.thresh_conf 做 query 级过滤, 须在 build_model 前注入
         cfg.thresh_conf = self.cfg.score_thresh
