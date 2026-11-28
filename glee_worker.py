@@ -226,7 +226,8 @@ class GLEEWorker:
             annotations.append(
                 {
                     "label": str(names[cls]),
-                    "score": round(float(score), 6),
+                    # 与 big_online.py 一致: 结果文件里 score 存字符串 (str(float(score)))
+                    "score": str(float(score)),
                     "points": xyxy_to_two_point(
                         (x1 + offset_x, y1 + offset_y, x2 + offset_x, y2 + offset_y),
                         width,
