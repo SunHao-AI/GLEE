@@ -1,0 +1,74 @@
+# vg-40 部署口径训练配置示例
+#
+# 源自 93 / 101 / 103 三台服务器上的：
+#   projects/GLEE/configs/images/Pro/Stage2_joint_training_CLIPteacher_EVA02L.yaml
+# 与上游版本的区别只在数据与资源相关项：单数据集 vg_captiontrain、1024 输入、
+# 1.0~1.2 缩放、小批量与少量 dataloader worker。
+#
+# 移植到新机器时需要确认的项：
+#   - DATASETS.TRAIN / TEST：按该机器实际准备好的数据集改，注释里保留了完整集合
+#   - SOLVER.IMS_PER_BATCH 与 DATALOADER.DATASET_BS：按显存调整，两者与 TRAIN 列表长度对应
+#   - DATALOADER.NUM_WORKERS：按 CPU 核数调整
+#   - INPUT.MIN_SCALE / MAX_SCALE：vg-40 用 1.0~1.2，上游联合训练用 0.1~2.0
+#   - OUTPUT_DIR：训练产物目录（已被 .gitignore 的 exp/ 覆盖）
+#   - MODEL.WEIGHTS 与 MODEL.EVA02.PRETRAINED_WEIGHT：权重需自行放入 model_zoo/ 与 weights/
+#   - 数据集根目录由环境变量 DETECTRON2_DATASETS 指定，未设置时回落到 ./datasets
+_BASE_: "../Lite/base_clip_teacher_image_R50.yaml"
+FIND_UNUSED_PARAMETERS: False # set FIND_UNUSED_PARAMETERS to False when use CHECKPOINT=True for EVA02 backbone
+MODEL:
+  WEIGHTS: "model_zoo/GLEE_Pro_pretrain.pth"
+  VISUAL_PROMPT: True
+  BACKBONE:
+    NAME: "D2_EVA02"
+  EVA02:
+    CHECKPOINT: True
+    PRETRAINED_WEIGHT: "weights/converted_EVA02_m38m_psz14to16.pth"
+  SEM_SEG_HEAD:
+    PIXEL_DECODER_NAME: "MaskDINOEncoder"
+    DIM_FEEDFORWARD: 2048
+    NUM_FEATURE_LEVELS: 4
+    TOTAL_NUM_FEATURE_LEVELS: 4
+    IN_FEATURES: ["p3", "p4", "p5", "p6"]
+    DEFORMABLE_TRANSFORMER_ENCODER_IN_FEATURES: ["p3", "p4", "p5", "p6"]
+    COMMON_STRIDE: 4
+    TRANSFORMER_ENC_LAYERS: 6
+    FEATURE_ORDER: "low2high"
+DATASETS:
+  # TRAIN: ( "openimage_train", "objects365_v2_train",  "lvis_v1_train", "vg_train", "vg_captiontrain", "coco_2017_train",  "refcoco-mixed" , "sa1b_1m", "UVO_frame_train", "bdd_det_train", "bdd_inst_train", "image_yt19", "image_yt21", "image_o", "refytb-imagelevel",)
+  TRAIN: ( "vg_captiontrain", )
+  TEST: ("coco_2017_val", "refcoco-unc-val", "lvis_v1_minival",)
+SOLVER:
+  IMS_PER_BATCH: 12
+  BASE_LR: 0.0001
+  STEPS: (400000,  )
+  MAX_ITER: 500000
+  WARMUP_ITERS: 1000
+  WARMUP_FACTOR: 0.01
+  WEIGHT_DECAY: 0.1
+  OPTIMIZER: "ADAMW"
+  BACKBONE_MULTIPLIER: 1.0
+  LR_DECAY_RATE: 0.8
+  LR_DECAY_RATE_NUM_LAYERS: 24
+  CHECKPOINT_PERIOD: 5000
+INPUT:
+  IMAGE_SIZE: 1024
+  MIN_SCALE: 1.0
+  MAX_SCALE: 1.2
+  FORMAT: "RGB"
+  DATASET_MAPPER_NAME: "coco_instance_lsj"
+TEST:
+  EVAL_PERIOD: 20000000000
+DATALOADER:
+  SAMPLER_TRAIN: "MultiDatasetSampler"
+  # DATASET_RATIO: [1.5, 1.5, 1.5, 1.0, 1.0, 1.5, 2.5, 2.5, 0.2, 0.1, 0.05, 0.3, 0.3, 0.3, 0.3]
+  DATASET_RATIO: [1.0]
+  USE_DIFF_BS_SIZE: True
+  DATASET_BS: [1]
+  # DATASET_BS: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+  # USE_RFS: [True, True, True, False, False, False,  False, False, False, False, False, False, False, False, False]
+  USE_RFS: [False]
+  # DATASET_ANN: ['box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box', 'box']
+  DATASET_ANN: ["box"]
+  FILTER_EMPTY_ANNOTATIONS: True
+  NUM_WORKERS: 1
+OUTPUT_DIR: ./exp/GLEE_Pro_CLIPteacher_joint

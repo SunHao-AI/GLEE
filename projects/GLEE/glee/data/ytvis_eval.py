@@ -10,7 +10,8 @@ import os
 from collections import OrderedDict
 import pycocotools.mask as mask_util
 import torch
-from pycocotools.ytvos import YTVOS
+
+# from pycocotools.ytvos import YTVOS
 
 import detectron2.utils.comm as comm
 from detectron2.config import CfgNode
@@ -73,10 +74,7 @@ class YTVISEvaluator(DatasetEvaluator):
         self._use_fast_impl = use_fast_impl
 
         if tasks is not None and isinstance(tasks, CfgNode):
-            self._logger.warning(
-                "COCO Evaluator instantiated using config, this is deprecated behavior."
-                " Please pass in explicit arguments instead."
-            )
+            self._logger.warning("COCO Evaluator instantiated using config, this is deprecated behavior." " Please pass in explicit arguments instead.")
             self._tasks = None  # Infering it from predictions should be better
         else:
             self._tasks = tasks
@@ -105,8 +103,7 @@ class YTVISEvaluator(DatasetEvaluator):
             outputs: the outputs of a COCO model. It is a list of dicts with key
                 "instances" that contains :class:`Instances`.
         """
-        if self.dataset_name.startswith("refytb-val") or self.dataset_name.startswith("rvos-refytb-val")\
-            or self.dataset_name.startswith("rvos-refdavis"):
+        if self.dataset_name.startswith("refytb-val") or self.dataset_name.startswith("rvos-refytb-val") or self.dataset_name.startswith("rvos-refdavis"):
             pass
         elif self.dataset_name.startswith("ytbvos"):
             pass
@@ -161,9 +158,7 @@ class YTVISEvaluator(DatasetEvaluator):
             for result in predictions:
                 category_id = result["category_id"]
                 assert category_id < num_classes, (
-                    f"A prediction has class={category_id}, "
-                    f"but the dataset only has {num_classes} classes and "
-                    f"predicted class id should be in [0, {num_classes - 1}]."
+                    f"A prediction has class={category_id}, " f"but the dataset only has {num_classes} classes and " f"predicted class id should be in [0, {num_classes - 1}]."
                 )
                 result["category_id"] = reverse_id_mapping[category_id]
 
@@ -192,9 +187,9 @@ def instances_to_coco_json_video(inputs, outputs):
 
     assert len(inputs) == 1, "More than one inputs are loaded for inference!"
 
-    if isinstance(outputs,list): #tao
+    if isinstance(outputs, list):  # tao
         ytvis_results = outputs
-    else: 
+    else:
         video_id = inputs[0]["video_id"]
         video_length = inputs[0]["length"]
 
@@ -217,16 +212,16 @@ def instances_to_coco_json_video(inputs, outputs):
 
             segms = []
             _boxes = []
-            for _mask,_box in zip(m,b):
+            for _mask, _box in zip(m, b):
                 if _mask is None:
                     segms.append(dummy_seg)
                     _boxes.append(None)
                 else:
                     rle = mask_util.encode(np.array(_mask[:, :, None], order="F", dtype="uint8"))[0]
                     segms.append(rle)
-                    if mask_util.area(rle)>5 and _box is not None:
+                    if mask_util.area(rle) > 5 and _box is not None:
                         _boxes.append(_box.tolist())
-                
+
             for rle in segms:
                 if not isinstance(rle["counts"], str):
                     rle["counts"] = rle["counts"].decode("utf-8")
@@ -241,11 +236,3 @@ def instances_to_coco_json_video(inputs, outputs):
             ytvis_results.append(res)
 
     return ytvis_results
-
-
-
-
-
-
-
-

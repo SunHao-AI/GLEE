@@ -1,0 +1,92 @@
+# =============================================================================
+# GLEE Pro + CLIP teacher + EVA02-L 第二阶段联合训练配置（示例）
+#
+# 用法：
+#   1. 复制为 custom_config/Stage2_joint_training_CLIPteacher_EVA02L.yaml
+#   2. 按实际环境修改下面标注「移植时需确认」的项
+#   3. 启动：
+#        DETECTRON2_DATASETS=/path/to/datasets \
+#        python tools/train_net.py \
+#            --config-file custom_config/Stage2_joint_training_CLIPteacher_EVA02L.yaml
+#
+# 数据根目录由 detectron2 的 DETECTRON2_DATASETS 环境变量决定（缺省 ./datasets）。
+# =============================================================================
+_BASE_: "../projects/GLEE/configs/images/Lite/base_clip_teacher_image_R50.yaml"
+
+# EVA02 backbone 开启 CHECKPOINT=True 时必须关闭，否则 DDP 报未使用参数
+FIND_UNUSED_PARAMETERS: False
+
+MODEL:
+  # 移植时需确认：预训练权重路径（相对仓库根或绝对路径均可）
+  WEIGHTS: "model_zoo/GLEE_Pro_pretrain.pth"
+
+  # 继续训练已有 checkpoint 时改用下面的写法（示例为某服务器的本地路径）
+  # WEIGHTS: "/path/to/models/model_0454999.pth"
+
+  VISUAL_PROMPT: True
+  BACKBONE:
+    NAME: "D2_EVA02"
+  EVA02:
+    CHECKPOINT: True
+    # 移植时需确认：EVA02 转换后权重（按 assets/INSTALL.md 的转换脚本生成）
+    PRETRAINED_WEIGHT: "weights/converted_EVA02_m38m_psz14to16.pth"
+  SEM_SEG_HEAD:
+    PIXEL_DECODER_NAME: "MaskDINOEncoder"
+    DIM_FEEDFORWARD: 2048
+    NUM_FEATURE_LEVELS: 4
+    TOTAL_NUM_FEATURE_LEVELS: 4
+    IN_FEATURES: ["p3", "p4", "p5", "p6"]
+    DEFORMABLE_TRANSFORMER_ENCODER_IN_FEATURES: ["p3", "p4", "p5", "p6"]
+    COMMON_STRIDE: 4
+    TRANSFORMER_ENC_LAYERS: 6
+    FEATURE_ORDER: "low2high"
+
+DATASETS:
+  # 移植时需确认：训练集。本例只跑 coco_2017_train，
+  # 完整联合训练可参考下方注释的多数据集写法（顺序须与 DATASET_RATIO / DATASET_BS / USE_RFS / DATASET_ANN 一一对应）
+  TRAIN: ("coco_2017_train",)
+  # TRAIN: ("openimage_train", "objects365_v2_train", "lvis_v1_train", "vg_train", "vg_captiontrain",
+  #         "coco_2017_train", "refcoco-mixed", "sa1b_1m", "UVO_frame_train", "bdd_det_train",
+  #         "bdd_inst_train", "image_yt19", "image_yt21", "image_o", "refytb-imagelevel")
+  TEST: ("coco_2017_val", "refcoco-unc-val", "lvis_v1_minival")
+
+SOLVER:
+  # 移植时需确认：总 batch size 与显存/卡数匹配
+  IMS_PER_BATCH: 2
+  BASE_LR: 0.0001
+  STEPS: (400000, )
+  MAX_ITER: 500000
+  WARMUP_ITERS: 1000
+  WARMUP_FACTOR: 0.01
+  WEIGHT_DECAY: 0.1
+  OPTIMIZER: "ADAMW"
+  BACKBONE_MULTIPLIER: 1.0
+  LR_DECAY_RATE: 0.8
+  LR_DECAY_RATE_NUM_LAYERS: 24
+  CHECKPOINT_PERIOD: 5000
+
+INPUT:
+  IMAGE_SIZE: 1024
+  MIN_SCALE: 0.8
+  MAX_SCALE: 1.5
+  FORMAT: "RGB"
+  DATASET_MAPPER_NAME: "coco_instance_lsj"
+
+TEST:
+  # 训练期间不评测（评测集很大，会显著拖慢训练）
+  EVAL_PERIOD: 20000000000
+
+DATALOADER:
+  SAMPLER_TRAIN: "MultiDatasetSampler"
+  # 与 DATASETS.TRAIN 一一对应；单数据集时 [1.0]
+  DATASET_RATIO: [1.0]
+  USE_DIFF_BS_SIZE: True
+  DATASET_BS: [2]
+  USE_RFS: [False]
+  DATASET_ANN: ["box"]
+  FILTER_EMPTY_ANNOTATIONS: True
+  # 移植时需确认：按机器 CPU 核数调整
+  NUM_WORKERS: 4
+
+# 移植时需确认：输出目录（日志 / checkpoint）；训练前需确保可写
+OUTPUT_DIR: ./exp/GLEE_Pro_CLIPteacher_joint

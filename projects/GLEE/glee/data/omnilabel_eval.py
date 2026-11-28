@@ -10,14 +10,14 @@ import os
 from collections import OrderedDict
 import pycocotools.mask as mask_util
 import torch
-from pycocotools.ytvos import YTVOS
+
+# from pycocotools.ytvos import YTVOS
 
 import detectron2.utils.comm as comm
 from detectron2.config import CfgNode
 from detectron2.data import MetadataCatalog
 from detectron2.evaluation import DatasetEvaluator
 from detectron2.utils.file_io import PathManager
-
 
 
 class OMNILABEL_Evaluator(DatasetEvaluator):
@@ -74,10 +74,7 @@ class OMNILABEL_Evaluator(DatasetEvaluator):
         self._use_fast_impl = use_fast_impl
 
         if tasks is not None and isinstance(tasks, CfgNode):
-            self._logger.warning(
-                "COCO Evaluator instantiated using config, this is deprecated behavior."
-                " Please pass in explicit arguments instead."
-            )
+            self._logger.warning("COCO Evaluator instantiated using config, this is deprecated behavior." " Please pass in explicit arguments instead.")
             self._tasks = None  # Infering it from predictions should be better
         else:
             self._tasks = tasks
@@ -92,7 +89,7 @@ class OMNILABEL_Evaluator(DatasetEvaluator):
 
         # Test set json files do not contain annotations (evaluation must be
         # performed using the COCO evaluation server).
-        self._do_evaluation =  False #"annotations" in self._ytvis_api.dataset
+        self._do_evaluation = False  # "annotations" in self._ytvis_api.dataset
 
     def reset(self):
         self._predictions = []
@@ -148,7 +145,6 @@ class OMNILABEL_Evaluator(DatasetEvaluator):
         self._logger.info("Preparing results for YTVIS format ...")
 
         # unmap the category ids for COCO
-       
 
         if self._output_dir:
             file_path = os.path.join(self._output_dir, "results.json")
@@ -177,11 +173,3 @@ class OMNILABEL_Evaluator(DatasetEvaluator):
 
 #     if isinstance(outputs,list): #tao
 #         ytvis_results = outputs
-
-
-
-
-
-
-
-
