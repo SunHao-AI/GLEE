@@ -435,9 +435,10 @@ class SetCriterion(nn.Module):
             score_mask[idx] = mask
             score_mask = score_mask.unsqueeze(-1).expand_as(target_score_onehot)
 
-            # 与 vg-40 服务器实现保持一致的零元素数断言（判据未改）
-            assert (mask == 0).sum() == (score_mask == 0).sum(), (
-                "mask and score_mask should have same number of zeros"
+            # score_mask 按 query 展开到全部类别列: 零元素数应为 忽略 query 数 × 类别数
+            num_classes = target_score_onehot.shape[-1]
+            assert (mask == 0).sum() * num_classes == (score_mask == 0).sum(), (
+                "ignored queries should zero out every class column of score_mask"
             )
 
             loss_conf = (
@@ -636,7 +637,7 @@ class SetCriterion(nn.Module):
         outputs_without_aux = {k: v for k, v in outputs.items() if k != "aux_outputs"}
 
         # Retrieve the matching between the outputs of the last layer and the targets
-        if self.dn is not "no" and mask_dict is not None:
+        if self.dn != "no" and mask_dict is not None:
             output_known_lbs_bboxes,num_tgt,single_pad,scalar = self.prep_for_dn(mask_dict)
             exc_idx = []
             for i in range(len(targets)):
