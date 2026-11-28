@@ -53,9 +53,14 @@ class GLEEInferConfig:
     slice_size: int = 1024
     overlap: int = 100
     nms_iou: float = 0.5
-    task: str = "detection"
-    dataset_name: str = "coco"
-    use_amp: bool = True
+    # 线上 big_online.py 以 task='vg' 调 mapper: eval 分支据此取 self.category
+    # (47 个业务类别) 作为 batch_name_list; 若改传 dataset_name='coco' 会切到
+    # 80 类名单, 类别名整体错位。dataset_name 为空时不写入 mapper 入参。
+    task: str = "vg"
+    dataset_name: str | None = None
+    # 线上推理无 autocast (big_dir.inference_context 仅切 eval + no_grad),
+    # 默认关掉 AMP 以保持数值口径一致
+    use_amp: bool = False
 
 
 def quad_tiles(width: int, height: int) -> Iterator[Tuple[int, int, int, int]]:
@@ -185,13 +190,15 @@ class GLEEWorker:
         score_thresh: float,
     ) -> List[Dict]:
         torch = self._torch
-        inputs = self.mapper(
-            {
-                "file_name": tile,
-                "task": self.cfg.task,
-                "dataset_name": self.cfg.dataset_name,
-            }
-        )
+        dataset_dict = {
+            "file_name": tile,
+            "task": self.cfg.task,
+        }
+        # dataset_name 仅在显式配置时写入: GLEE.get_task_name 优先按 dataset_name
+        # 解析任务名, 空值写入会破坏线上 task='vg' 的类别口径
+        if self.cfg.dataset_name:
+            dataset_dict["dataset_name"] = self.cfg.dataset_name
+        inputs = self.mapper(dataset_dict)
         use_amp = self.cfg.use_amp and torch.cuda.is_available()
         with torch.inference_mode(), torch.cuda.amp.autocast(enabled=use_amp):
             outputs = self.model([inputs])
