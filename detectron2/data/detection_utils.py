@@ -178,17 +178,12 @@ def read_image(file_name, format=None):
             supported image modes in PIL or "BGR"; float (0-1 for Y) for YUV-BT.601.
     """
     if isinstance(file_name, Image.Image):
-        image = file_name
-        image = _apply_exif_orientation(image)
+        return convert_PIL_to_numpy(_apply_exif_orientation(file_name), format)
+
+    # work around this bug: https://github.com/python-pillow/Pillow/issues/3973
+    with PathManager.open(file_name, "rb") as f:
+        image = _apply_exif_orientation(Image.open(f))
         return convert_PIL_to_numpy(image, format)
-    else:
-
-        with PathManager.open(file_name, "rb") as f:
-            image = Image.open(f)
-
-            # work around this bug: https://github.com/python-pillow/Pillow/issues/3973
-            image = _apply_exif_orientation(image)
-            return convert_PIL_to_numpy(image, format)
 
 
 def check_image_size(dataset_dict, image):

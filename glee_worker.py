@@ -22,6 +22,7 @@
   默认取 quad 是为了替换线上 GLEE 在线任务时结果口径不变; 需要更高小目标召回时切 slice.
 - 输出为原始类别名 (模型 batch_name_list), 业务类别映射由调用方负责.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -73,7 +74,9 @@ def quad_tiles(width: int, height: int) -> Iterator[Tuple[int, int, int, int]]:
     yield mid_w, mid_h, width, height
 
 
-def iter_tiles(width: int, height: int, slice_size: int, overlap: int) -> Iterator[Tuple[int, int, int, int]]:
+def iter_tiles(
+    width: int, height: int, slice_size: int, overlap: int
+) -> Iterator[Tuple[int, int, int, int]]:
     """生成滑窗切片框 (x1, y1, x2, y2), 覆盖到图片右/下边界.
 
     slice_size <= 0 或图片任一边小于切片时返回整图一块, 避免无意义切片.
@@ -294,7 +297,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--weights", required=True, help="模型权重")
     parser.add_argument("--device", default="cuda", help="推理设备, 如 cuda / cuda:1 / cpu")
     parser.add_argument("--score-thresh", type=float, default=0.4)
-    parser.add_argument("--split-mode", default="quad", choices=("quad", "slice"), help="quad=2x2(线上口径), slice=滑窗")
+    parser.add_argument(
+        "--split-mode",
+        default="quad",
+        choices=("quad", "slice"),
+        help="quad=2x2(线上口径), slice=滑窗",
+    )
     parser.add_argument("--slice-size", type=int, default=1024)
     parser.add_argument("--overlap", type=int, default=100)
     parser.add_argument("--nms-iou", type=float, default=0.5)

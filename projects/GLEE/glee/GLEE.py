@@ -9,6 +9,7 @@ https://arxiv.org/abs/2312.09158
 
 import datetime
 import json
+import logging
 import math
 import threading
 from os import DirEntry
@@ -55,6 +56,15 @@ __all__ = ["GLEE"]
 # 与 vg-40 部署副本保持一致的导出参数
 SAVE_SCORE_THRESHOLD = 0.4
 SAVE_DEBUG_PROBABILITY = 0.1
+SAVE_OVERLAY_ALPHA = 0.5
+SAVE_BOX_THICKNESS = 2
+SAVE_TEXT_SIZE = 0.5
+SAVE_TEXT_THICKNESS = 1
+SAVE_TEXT_OFFSET_Y = 5
+SAVE_JSON_DIR = "cache"
+SAVE_DEBUG_DIR = "tmp"
+
+logger = logging.getLogger(__name__)
 
 
 def save_image_with_boxes_masks(
@@ -86,19 +96,57 @@ def save_image_with_boxes_masks(
         for box, cls in zip(boxes, category):
             x1, y1, x2, y2 = box
             cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
-            cv2.putText(img, str(cls), (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+            cv2.putText(
+                img, str(cls), (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2
+            )
     elif instances.has("gt_boxes") and instances.has("gt_classes"):
         boxes = instances.gt_boxes.tensor.cpu().numpy().astype(int)
         classes = instances.gt_classes.cpu().numpy()
         for box, cls in zip(boxes, classes):
             x1, y1, x2, y2 = box
             cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
-            cv2.putText(img, str(cls), (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+            cv2.putText(
+                img, str(cls), (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2
+            )
 
     if save_path != "":
         cv2.imwrite(save_path, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         print(f"保存完成: {save_path}")
     return img
+
+
+def _write_debug_images(input_per_image: Dict, image: np.ndarray, img_src: np.ndarray) -> None:
+    """抽样落盘调试图：jpg 为预测叠加图，.src.jpg 为 GT 叠加图，文件名含时间戳/PID/原图名。"""
+    os.makedirs(SAVE_DEBUG_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    prefix = f"{SAVE_DEBUG_DIR}/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}"
+    if "save_name" in input_per_image:
+        prefix = f"{prefix}.{os.path.basename(input_per_image['save_name'])}"
+    cv2.imwrite(f"{prefix}.jpg", image)
+    cv2.imwrite(f"{prefix}.src.jpg", img_src)
+
+
+def _write_labelme_result(input_per_image: Dict, data: Dict, image_load: np.ndarray) -> None:
+    """把 labelme 结构写回 cache/<原图名去扩展名>.json，并把标注图写回同目录。
+
+    原图名不含扩展名时沿用 rfind 截断行为，保持与 vg-40 线上输出路径口径一致。
+    写盘失败只记日志，不影响训练/推理主流程。
+    """
+    try:
+        save_name = input_per_image["save_name"]
+        jsonname = os.path.join(SAVE_JSON_DIR, save_name[: save_name.rfind(".")] + ".json")
+        if os.path.exists(jsonname):
+            with open(jsonname, "r") as f:
+                json_data = json.load(f)
+            data["shapes"].extend(json_data["shapes"])
+        os.makedirs(os.path.dirname(jsonname), exist_ok=True)
+        with open(jsonname, "w") as f:
+            json.dump(data, f, indent=4)
+        cv2.imwrite(
+            os.path.join(os.path.dirname(jsonname), os.path.basename(save_name)), image_load
+        )
+    except Exception:
+        logger.exception("写 labelme 结果失败: %s", input_per_image.get("save_name"))
 
 
 @META_ARCH_REGISTRY.register()
@@ -679,9 +727,12 @@ class GLEE(nn.Module):
         只有样本带 save_name / crop_box / flag 等部署键时才会被 save_thread 调用；
         输入图像按服务器约定固定为 1024x1024。
         """
-        assert batched_inputs[0]['image'].shape[1] == 1024 and batched_inputs[0]['image'].shape[2] == 1024
-        height = batched_inputs[0]['image'].shape[1]
-        width = batched_inputs[0]['image'].shape[2]
+        assert (
+            batched_inputs[0]["image"].shape[1] == 1024
+            and batched_inputs[0]["image"].shape[2] == 1024
+        )
+        height = batched_inputs[0]["image"].shape[1]
+        width = batched_inputs[0]["image"].shape[2]
         mask_pred_results = F.interpolate(
             mask_pred_results,
             size=(height, width),
@@ -689,7 +740,11 @@ class GLEE(nn.Module):
             align_corners=False,
         )
         for mask_cls_result, mask_pred_result, mask_box_result, input_per_image, image_size in zip(
-            mask_cls_results, mask_pred_results, mask_box_results, batched_inputs, images.image_sizes
+            mask_cls_results,
+            mask_pred_results,
+            mask_box_results,
+            batched_inputs,
+            images.image_sizes,
         ):
             new_size = mask_pred_result.shape[-2:]
             if self.is_lsj:
@@ -698,20 +753,26 @@ class GLEE(nn.Module):
             else:
                 crop_size = image_size
             mask_pred_result = mask_pred_result[None,][:, :, : crop_size[0], : crop_size[1]]
-            mask_pred_result = F.interpolate(mask_pred_result, size=(height, width), mode="bilinear", align_corners=False)[0]
+            mask_pred_result = F.interpolate(
+                mask_pred_result, size=(height, width), mode="bilinear", align_corners=False
+            )[0]
             mask_cls_result = mask_cls_result.to(mask_pred_result)
             if not self.instance_on:
                 continue
             mask_box_result = mask_box_result.to(mask_pred_result)
             if self.is_lsj:
-                mask_box_result = self.LSJ_box_postprocess(mask_box_result, new_size, crop_size, height, width)
+                mask_box_result = self.LSJ_box_postprocess(
+                    mask_box_result, new_size, crop_size, height, width
+                )
             else:
                 height = new_size[0] / crop_size[0] * height
                 width = new_size[1] / crop_size[1] * width
                 mask_box_result = self.box_postprocess(mask_box_result, height, width)
-            instance_r = self.instance_inference(mask_cls_result, mask_pred_result, mask_box_result, task)
+            instance_r = self.instance_inference(
+                mask_cls_result, mask_pred_result, mask_box_result, task
+            )
 
-            image = input_per_image['image'].cpu().numpy()
+            image = input_per_image["image"].cpu().numpy()
             image = np.transpose(image, (1, 2, 0))
             image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
 
@@ -729,28 +790,30 @@ class GLEE(nn.Module):
                     continue
                 color = self.colors[classes[i]]
                 colored_mask = (masks[i][:, :, None] * color[None, None, :]).astype(np.uint8)
-                image = cv2.addWeighted(image, 1, colored_mask, 0.5, 0)
+                image = cv2.addWeighted(image, 1, colored_mask, SAVE_OVERLAY_ALPHA, 0)
                 x1, y1, x2, y2 = boxes[i].astype(int)
-                cv2.rectangle(image, (x1, y1), (x2, y2), color.tolist(), 2)
-                cv2.putText(image, f"{int(scores[i] * 100)} {batch_name_list[classes[i]]}", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color.tolist(), 1)
+                cv2.rectangle(image, (x1, y1), (x2, y2), color.tolist(), SAVE_BOX_THICKNESS)
+                cv2.putText(
+                    image,
+                    f"{int(scores[i] * 100)} {batch_name_list[classes[i]]}",
+                    (x1, y1 - SAVE_TEXT_OFFSET_Y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    SAVE_TEXT_SIZE,
+                    color.tolist(),
+                    SAVE_TEXT_THICKNESS,
+                )
                 pred_boxes.append(boxes[i])
                 pred_labels.append(batch_name_list[classes[i]])
                 pred_scores.append(scores[i])
                 pred_colors.append(color)
 
             if random.random() < SAVE_DEBUG_PROBABILITY and len(pred_boxes) > 0:
-                os.makedirs('tmp', exist_ok=True)
-                img_src = save_image_with_boxes_masks(input_per_image, category=input_per_image['object_descriptions'])
+                img_src = save_image_with_boxes_masks(
+                    input_per_image, category=input_per_image["object_descriptions"]
+                )
                 img_src = cv2.cvtColor(img_src, cv2.COLOR_RGB2BGR)
-                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                if 'save_name' in input_per_image:
-                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.{os.path.basename(input_per_image['save_name'])}.jpg", image)
-                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.{os.path.basename(input_per_image['save_name'])}.src.jpg", img_src)
-                else:
-                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.jpg", image)
-                    cv2.imwrite(f"tmp/mergeimg.{stamp}.{input_per_image['flag']}.{os.getpid()}.src.jpg", img_src)
-            if len(pred_scores) == 0:
+                _write_debug_images(input_per_image, image, img_src)
+            if not pred_scores:
                 continue
 
             shapes = sorted(
@@ -761,50 +824,56 @@ class GLEE(nn.Module):
             shapes = [[score, box, label, color] for score, box, label, color in shapes]
 
             shapes_ = []
-            image_load = cv2.imread(input_per_image['save_name'])
-            if input_per_image['crop_box'] is None:
+            image_load = cv2.imread(input_per_image["save_name"])
+            if input_per_image["crop_box"] is None:
                 sx = image_load.shape[1] / width
                 sy = image_load.shape[0] / height
                 offx = 0
                 offy = 0
             else:
-                crop_box = input_per_image['crop_box']
+                crop_box = input_per_image["crop_box"]
                 sx = (crop_box[2] - crop_box[0]) / width
                 sy = (crop_box[3] - crop_box[1]) / height
                 offx = crop_box[0]
                 offy = crop_box[1]
-            data = get_json_template(picname=os.path.basename(input_per_image['save_name']), height=image_load.shape[0], width=image_load.shape[1])
+            data = get_json_template(
+                picname=os.path.basename(input_per_image["save_name"]),
+                height=image_load.shape[0],
+                width=image_load.shape[1],
+            )
             for shape in shapes:
-                data['shapes'][0]['label'] = str(shape[2])
-                data['shapes'][0]['text'] = str(shape[0])
-                if input_per_image.get('flip', False):
+                data["shapes"][0]["label"] = str(shape[2])
+                data["shapes"][0]["text"] = str(shape[0])
+                if input_per_image.get("flip", False):
                     shape[1] = self.hflip_box_xyxy(shape[1], width)
                 x1, y1, x2, y2 = shape[1]
                 x1 = int(x1 * sx) + offx
                 y1 = int(y1 * sy) + offy
                 x2 = int(x2 * sx) + offx
                 y2 = int(y2 * sy) + offy
-                data['shapes'][0]['points'] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
-                shapes_.append(copy.deepcopy(data['shapes'][0]))
+                data["shapes"][0]["points"] = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+                shapes_.append(copy.deepcopy(data["shapes"][0]))
                 color = shape[3].tolist()
-                cv2.rectangle(image_load, (x1, y1), (x2, y2), color, 2)
-                if input_per_image['crop_box'] is not None:
-                    cv2.rectangle(image_load, (crop_box[0], crop_box[1]), (crop_box[2], crop_box[3]), color, 2)
-                cv2.putText(image_load, f"{int(shape[0] * 100)} {shape[2]}", (x1, y1 - 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-            data['shapes'] = shapes_
-            try:
-                jsonname = 'cache/' + input_per_image['save_name'][:input_per_image['save_name'].rfind('.')] + '.json'
-                if os.path.exists(jsonname):
-                    with open(jsonname, 'r') as f:
-                        json_data = json.load(f)
-                    data['shapes'].extend(json_data['shapes'])
-                os.makedirs(os.path.dirname(jsonname), exist_ok=True)
-                with open(jsonname, 'w') as f:
-                    json.dump(data, f, indent=4)
-                cv2.imwrite(os.path.dirname(jsonname) + '/' + os.path.basename(input_per_image['save_name']), image_load)
-            except Exception as e:
-                print(e)
+                cv2.rectangle(image_load, (x1, y1), (x2, y2), color, SAVE_BOX_THICKNESS)
+                if input_per_image["crop_box"] is not None:
+                    cv2.rectangle(
+                        image_load,
+                        (crop_box[0], crop_box[1]),
+                        (crop_box[2], crop_box[3]),
+                        color,
+                        SAVE_BOX_THICKNESS,
+                    )
+                cv2.putText(
+                    image_load,
+                    f"{int(shape[0] * 100)} {shape[2]}",
+                    (x1, y1 - SAVE_TEXT_OFFSET_Y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    SAVE_TEXT_SIZE,
+                    color,
+                    SAVE_TEXT_THICKNESS,
+                )
+            data["shapes"] = shapes_
+            _write_labelme_result(input_per_image, data, image_load)
 
     def save_thread(
         self,
@@ -819,17 +888,20 @@ class GLEE(nn.Module):
         仅当批内存在带 jsonname 键的部署样本时才启动，避免普通训练批次
         为线程做无谓的张量深拷贝。
         """
-        if not any('jsonname' in batch for batch in batched_inputs):
+        if not any("jsonname" in batch for batch in batched_inputs):
             return False
-        worker = threading.Thread(target=self.save, args=(
-            copy.deepcopy(images),
-            copy.deepcopy(batched_inputs),
-            outputs["pred_logits"].detach().clone(),
-            outputs["pred_masks"].detach().clone(),
-            outputs["pred_boxes"].detach().clone(),
-            task,
-            batch_name_list,
-        ))
+        worker = threading.Thread(
+            target=self.save,
+            args=(
+                copy.deepcopy(images),
+                copy.deepcopy(batched_inputs),
+                outputs["pred_logits"].detach().clone(),
+                outputs["pred_masks"].detach().clone(),
+                outputs["pred_boxes"].detach().clone(),
+                task,
+                batch_name_list,
+            ),
+        )
         worker.start()
         return True
 
