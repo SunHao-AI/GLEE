@@ -11,7 +11,10 @@ from collections import OrderedDict
 import pycocotools.mask as mask_util
 import torch
 
-# from pycocotools.ytvos import YTVOS
+try:
+    from pycocotools.ytvos import YTVOS
+except ImportError:  # 新版 pycocotools 不再打包 ytvos, 仅视频评测路径需要
+    YTVOS = None
 
 import detectron2.utils.comm as comm
 from detectron2.config import CfgNode
@@ -84,6 +87,8 @@ class YTVISEvaluator(DatasetEvaluator):
         self._metadata = MetadataCatalog.get(dataset_name)
 
         json_file = PathManager.get_local_path(self._metadata.json_file)
+        if YTVOS is None:
+            raise RuntimeError("当前 pycocotools 未提供 pycocotools.ytvos, 无法执行 YTVIS 视频评测")
         with contextlib.redirect_stdout(io.StringIO()):
             self._ytvis_api = YTVOS(json_file)
 
