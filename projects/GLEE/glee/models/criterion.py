@@ -149,12 +149,12 @@ dice_loss_jit = torch.jit.script(
 
 
 def dice_loss_another(
-        inputs: torch.Tensor,
-        targets: torch.Tensor,
-        num_masks: float,
-        labels: torch.Tensor,
-        ignore_label: int = IGNORE_CLASS_LABEL,
-    ) -> torch.Tensor:
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    num_masks: float,
+    labels: torch.Tensor,
+    ignore_label: int = IGNORE_CLASS_LABEL,
+) -> torch.Tensor:
     """忽略 ignore_label 样本的 dice loss（vg-40 训练口径），其余样本按比例放大。"""
     inputs = inputs.sigmoid()
     inputs = inputs.flatten(1)
@@ -203,12 +203,12 @@ sigmoid_ce_loss_jit = torch.jit.script(
 
 
 def sigmoid_ce_loss_another(
-        inputs: torch.Tensor,
-        targets: torch.Tensor,
-        num_masks: float,
-        labels: torch.Tensor,
-        ignore_label: int = IGNORE_CLASS_LABEL,
-    ) -> torch.Tensor:
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    num_masks: float,
+    labels: torch.Tensor,
+    ignore_label: int = IGNORE_CLASS_LABEL,
+) -> torch.Tensor:
     """忽略 ignore_label 样本的逐点 BCE loss（vg-40 训练口径），其余样本按比例放大。"""
     loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
 
@@ -428,14 +428,29 @@ class SetCriterion(nn.Module):
 
             # 忽略 IGNORE_CLASS_LABEL 类别的置信度监督（vg-40 数据口径）
             mask = (target_classes_o != IGNORE_CLASS_LABEL).float()
-            score_mask = torch.ones(src_scores.shape[:2], dtype=src_scores.dtype, device=src_scores.device)
+            score_mask = torch.ones(
+                src_scores.shape[:2], dtype=src_scores.dtype, device=src_scores.device
+            )
             mask = mask.to(dtype=score_mask.dtype)
             score_mask[idx] = mask
             score_mask = score_mask.unsqueeze(-1).expand_as(target_score_onehot)
 
-            assert (mask == 0).sum() == (score_mask == 0).sum(), 'mask and score_mask should have same number of zeros'
+            # 与 vg-40 服务器实现保持一致的零元素数断言（判据未改）
+            assert (mask == 0).sum() == (score_mask == 0).sum(), (
+                "mask and score_mask should have same number of zeros"
+            )
 
-            loss_conf = sigmoid_focal_conf_another_loss(score_mask, src_scores, target_score_onehot, num_boxes, alpha=self.focal_alpha, gamma=2) * num_boxes
+            loss_conf = (
+                sigmoid_focal_conf_another_loss(
+                    score_mask,
+                    src_scores,
+                    target_score_onehot,
+                    num_boxes,
+                    alpha=self.focal_alpha,
+                    gamma=2,
+                )
+                * num_boxes
+            )
             losses = {
             'loss_conf':loss_conf + (outputs['pred_logits']*0).sum()
             }
