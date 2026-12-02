@@ -427,6 +427,28 @@ class GLEE(nn.Module):
             "image_tao": len(TAO_CATEGORIES),
             "tao_video": len(TAO_CATEGORIES),
         }
+        # vg 任务类别表: 顺序即 checkpoint 分类头索引, 与线上 vg-40 权重逐字一致, 不得重排
+        self.category = [
+            "stacking of tires", "roof puddle", "other ship", "uncovered truck", "tanker",
+            "chimney emission", "pipe", "green algae", "drying grains on the road", "excavator",
+            "highway billboard", "damaged greenhouse", "mobile vendors", "satellite dish receiver",
+            "building exterior advertisement", "dring along the street", "bricks pile",
+            "passenger ship", "trace of straw burning", "building damage", "glass roof", "bulldozer",
+            "covered truck", "crane", "iInflatable arches", "waste pile", "roof greenery",
+            "the crops have lodged", "gravel pile", "wall collapse and damage", "cargo ship",
+            "small ship", "iron awning", "traffic blur", "muck", "wood ship", "soil coverage net",
+            "sand dredger", "bus", "standing trees change color", "road damage", "grave",
+            "hang balloons", "construction site", "empty truck", "road water logging",
+            "rural house under construction",
+        ]
+        if cfg.class_50:
+            self.category = self.category + [
+                "river", "fire escape", "towercrane",
+                "people", "road sediment", "water cloudy", "smelly water", "water garbage",
+                "road construction", "roof garbage", "car",
+            ]
+        # 补齐到 200: text prompt 按 200 个 query 构建, 超出类别表的索引挂占位名
+        self.category = self.category + [str(i) for i in range(len(self.category), 200)]
         for k, v in odinw_category_dict.items():
             if k == "odinw13_Rabbits":
                 self.dataset_name_dicts.update({k: ["rabbits" for cat in v]})
@@ -977,7 +999,10 @@ class GLEE(nn.Module):
                 # batched_inputs[0]['image'] = zero_pad
 
                 images = self.preprocess_image(batched_inputs, task)
-                batch_name_list = self.dataset_name_dicts[task]
+                if task == "vg":
+                    batch_name_list = self.category
+                else:
+                    batch_name_list = self.dataset_name_dicts[task]
 
                 (outputs, _), _, _ = self.glee(images, prompt_list, task, batch_name_list=batch_name_list, is_train=False)
 

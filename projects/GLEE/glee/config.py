@@ -14,6 +14,8 @@ def add_glee_config(cfg):
     """
     
     cfg.FIND_UNUSED_PARAMETERS = True
+    # vg 类别口径开关: False=47 类线 (model_0454999.pth), True=58 类 vg-40 线
+    cfg.class_50 = False
     cfg.MODEL.MAX_CATEGORY_LEN = 100
     cfg.MODEL.PSEUDO_VIDEO = False
     cfg.MODEL.FREEZE_WHOLE = False

@@ -90,3 +90,6 @@ DATALOADER:
 
 # 移植时需确认：输出目录（日志 / checkpoint）；训练前需确保可写
 OUTPUT_DIR: ./exp/GLEE_Pro_CLIPteacher_joint
+
+# 模型类别口径: false=47 类 (model_0454999.pth); true=58 类 vg-40 (class_50 权重)
+class_50: false
